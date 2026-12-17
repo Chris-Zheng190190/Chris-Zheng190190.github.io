@@ -249,6 +249,12 @@
         <option value="slow">超慢（极稳）</option>
         <option value="fast">快速（可能限流）</option>
       </select></label>
+      <label>数据源 <select id="pSource">
+        <option value="auto" selected>智能切换（推荐）</option>
+        <option value="backup">仅备源（东财被封时选）</option>
+        <option value="east">仅东财</option>
+      </select></label>
+      <label class="hint" style="flex-basis:100%">数据源说明：东财字段最全（含量比/行业），被封时切新浪/腾讯备源（无量比/行业，相关条件自动跳过）。若东财一直限流，直接选「仅备源」可省去撞墙等待。</label>
       <label class="hint" style="flex-basis:100%">题材关键词：<input type="text" class="wide" id="pTheme" placeholder="例如：半导体, 人工智能, 军工, 华为（逗号分隔，勾选后生效）"></label>
     </div>
   </div>
@@ -386,7 +392,8 @@ const NET = {
   cache: new Map(), failStreak: 0, throttledHits: 0
 };
 function setPace(p){ NET.baseGap = NET.gap = ({fast:80, steady:220, slow:600})[p] || 220; }
-function queued(url, extractor){
+// 统一的节流执行器：主源用 JSONP，备源用 fetch（都要排队、都吃缓存、都参与退避）
+function queued(url, runner){
   const job = NET.chain.then(async ()=>{
     const wait = NET.lastAt + NET.gap - Date.now();
     if(wait > 0) await sleep(wait);
@@ -394,8 +401,7 @@ function queued(url, extractor){
     if(NET.cache.has(url)) return NET.cache.get(url);
     let val = null;
     try{
-      const d = await jsonp(url);
-      if(d && d.data) val = extractor(d);
+      val = await runner();
       if(val === null || val === undefined) throw new Error('empty');
       NET.failStreak = 0;
       NET.gap = Math.max(NET.baseGap, NET.gap * 0.8);
@@ -404,17 +410,47 @@ function queued(url, extractor){
     }catch(e){
       NET.failStreak++; NET.throttledHits++;
       NET.gap = Math.min(4000, NET.gap * 1.6 + Math.random()*200);
-      if(NET.failStreak >= 2 && $('phase')) setPhase('⚠ 接口限流，已自动降速重试…');
+      // 连续失败 3 次 → 全局降级到备源（避免每只股票都撞墙）
+      if(NET.failStreak >= 3 && SRC.mode === 'auto' && !SRC.globalBackup){
+        SRC.globalBackup = true;
+        SRC.rank = SRC.daily = SRC.m5 = SRC.intraday = 'backup';
+        if($('phase')) setPhase('⚠ 东财持续限流，已全局切换备源…');
+      } else if(NET.failStreak >= 2 && $('phase')){
+        setPhase('⚠ 接口限流，已自动降速…');
+      }
       throw e;
     }
   });
   NET.chain = job.catch(()=>{});
   return job;
 }
+// 主源（东财 JSONP）
+function eastFetch(url, extractor){
+  return queued(url, async ()=>{
+    const d = await jsonp(url, 6000);
+    const v = (d && d.data) ? extractor(d) : null;
+    if(v === null || v === undefined) throw new Error('empty');
+    return v;
+  });
+}
+// 备源（fetch），同样排队节流；失败也计入退避
+function backupFetch(url, extractor){
+  return queued('B|'+url, async ()=>{
+    const ctrl = new AbortController();
+    const timer = setTimeout(()=>ctrl.abort(), 10000);
+    try{
+      const r = await fetch(url, {signal:ctrl.signal});
+      const d = JSON.parse(await r.text());
+      const v = extractor(d);
+      if(v === null || v === undefined) throw new Error('empty');
+      return v;
+    } finally { clearTimeout(timer); }
+  });
+}
 async function retryFetch(url, extractor, tries=4){
   let lastErr;
   for(let i=0;i<tries;i++){
-    try{ return await queued(url, extractor); }
+    try{ return await eastFetch(url, extractor); }
     catch(e){ lastErr=e; await sleep(300*(i+1)); }
   }
   return null;
@@ -430,20 +466,29 @@ async function backupJson(url){
   try{ const r = await fetch(url, {signal:ctrl.signal}); return JSON.parse(await r.text()); }
   finally{ clearTimeout(timer); }
 }
-const SRC = { rank:'east', daily:'east', m5:'east', intraday:'east' };
+// mode: auto=智能切换 / backup=仅备源 / east=仅东财；globalBackup=自动降级标记
+const SRC = { mode:'auto', globalBackup:false, rank:'east', daily:'east', m5:'east', intraday:'east' };
+function initSource(mode){
+  SRC.mode = mode; SRC.globalBackup = false;
+  const east = mode !== 'backup';
+  SRC.rank = SRC.daily = SRC.m5 = SRC.intraday = east ? 'east' : 'backup';
+}
+function useEast(key){ return SRC.mode !== 'backup' && SRC[key] === 'east' && !SRC.globalBackup; }
 function markSrc(k, name){ if(SRC[k] !== name){ SRC[k] = name; console.log(`[数据源] ${k} → ${name}`); } }
 
 async function fetchRankPage(fs, pn){
-  if(SRC.rank === 'east'){
+  if(useEast('rank')){
     const url = 'https://push2.eastmoney.com/api/qt/clist/get'
       + `?pn=${pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3&fs=${fs}`
       + '&fields=f2,f3,f8,f10,f12,f14,f21,f100';
-    const east = await retryFetch(url, d => (d.data.diff && d.data.diff.length) ? d.data.diff : null, 2);
+    // 仅重试 1 次：撞墙快速切备源，避免每页卡 8 秒
+    const east = await retryFetch(url, d => (d.data.diff && d.data.diff.length) ? d.data.diff : null, 1);
     if(east) return east;
-    markSrc('rank','backup');
+    if(SRC.mode !== 'east') markSrc('rank','backup');
   }
+  if(SRC.mode === 'east') return [];
   const url = `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=${pn}&num=80&sort=changepercent&asc=0&node=hs_a&symbol=&_s_r_a=page`;
-  const d = await backupJson(url);
+  const d = await backupFetch(url, x=>Array.isArray(x)?x:null).catch(()=>null);
   if(!Array.isArray(d)) return [];
   return d.map(it=>({
     f2: Number(it.trade), f3: Number(it.changepercent), f8: Number(it.turnoverratio),
@@ -452,43 +497,44 @@ async function fetchRankPage(fs, pn){
 }
 async function fetchKline(sec, klt, lmt){
   const key = klt===101 ? 'daily' : 'm5';
-  if(SRC[key] === 'east'){
+  if(useEast(key)){
     const url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get'
       + `?ut=${UT}&secid=${sec}&klt=${klt}&fqt=1&lmt=${lmt}&end=20500101`
       + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56';
-    const east = await retryFetch(url, d => (d.data.klines && d.data.klines.length) ? d.data.klines : null, 2);
+    const east = await retryFetch(url, d => (d.data.klines && d.data.klines.length) ? d.data.klines : null, 1);
     if(east) return east;
-    markSrc(key,'backup');
+    if(SRC.mode !== 'east') markSrc(key,'backup');
   }
+  if(SRC.mode === 'east') return [];
   const code = sec.split('.')[1];
   try{
     if(klt === 101){
-      const d = await backupJson(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${txCode(code)},day,,,${lmt},qfq`);
-      const arr = d?.data?.[txCode(code)]?.qfqday || [];
-      return arr.map(r=>r.slice(0,6).join(','));
+      const d = await backupFetch(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${txCode(code)},day,,,${lmt},qfq`,
+        x=>x?.data?.[txCode(code)]?.qfqday || null);
+      return d.map(r=>r.slice(0,6).join(','));
     }else{
-      const d = await backupJson(`https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${txCode(code)}&scale=5&ma=no&datalen=${lmt}`);
-      if(!Array.isArray(d)) return [];
+      const d = await backupFetch(`https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${txCode(code)}&scale=5&ma=no&datalen=${lmt}`,
+        x=>Array.isArray(x)?x:null);
       return d.map(r=>`${r.day.slice(0,16)},${r.open},${r.close},${r.high},${r.low},${r.volume}`);
     }
   }catch(e){ return []; }
 }
 async function fetchTrends(sec){
-  if(SRC.intraday === 'east'){
+  if(useEast('intraday')){
     const url = 'https://push2his.eastmoney.com/api/qt/stock/trends2/get'
       + `?secid=${sec}&ndays=1&iscr=0&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f53,f56,f57`;
-    const east = await retryFetch(url, d => (d.data.trends && d.data.trends.length) ? d.data.trends : null, 2);
+    const east = await retryFetch(url, d => (d.data.trends && d.data.trends.length) ? d.data.trends : null, 1);
     if(east) return east;
-    markSrc('intraday','backup');
+    if(SRC.mode !== 'east') markSrc('intraday','backup');
   }
+  if(SRC.mode === 'east') return [];
   const code = sec.split('.')[1];
   try{
-    const d = await backupJson(`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${txCode(code)}`);
-    const arr = d?.data?.[txCode(code)]?.data?.data || [];
-    const date = d?.data?.[txCode(code)]?.data?.date || '';
-    return arr.map(line=>{
+    const d = await backupFetch(`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${txCode(code)}`,
+      x=>x?.data?.[txCode(code)]?.data?.data || null);
+    return d.map(line=>{
       const [t, price, vol, amt] = line.split(' ');
-      return `${date} ${t.slice(0,2)}:${t.slice(2)},${price},${vol},${amt}`;
+      return `${t.slice(0,2)}:${t.slice(2)},${price},${vol},${amt}`;
     });
   }catch(e){ return []; }
 }
@@ -580,6 +626,7 @@ async function run(){
   if(running) return;
   running = true; stopFlag = false;
   NET.cache.clear(); NET.failStreak = 0; NET.throttledHits = 0; NET.lastAt = 0;
+  initSource($('pSource').value);
   $('btnRun').disabled = true; $('btnStop').style.display='';
   $('sTotal').textContent='-'; $('sCoarse').textContent='-'; $('sCore').textContent='-'; $('sFinal').textContent='-';
   $('sTotal').className='v grey'; $('sCoarse').className='v grey'; $('sCore').className='v grey';
@@ -617,6 +664,7 @@ async function run(){
 
     const reasons = {};
     const addWhy = k => reasons[k] = (reasons[k]||0)+1;
+    let degradedLB = false;
     const coarse = [];
     for(const it of raw){
       const pct = it.f3, price = it.f2, lb = it.f10, to = it.f8, mc = it.f21;
@@ -627,11 +675,13 @@ async function run(){
       if(pct < minPct){ addWhy('涨幅过低'); continue; }
       if(pct > maxPct){ addWhy('涨幅过高'); continue; }
       if(cNoLimitUp && ((isCX && pct>=19.7) || (!isCX && pct>=9.7))){ addWhy('已涨停'); continue; }
-      if(lb === '-' && (cVol || cTheme)){ addWhy('备源无量比/行业数据'); continue; }
-      if(cVol && (lb==='-' || Number(lb) < 1)){ addWhy('量比<1'); continue; }
+      // 备源（新浪）不提供量比/行业：自动降级这两个条件，而不是把股票全砍掉
+      const noLB = (lb === '-' || lb === undefined);
+      if(noLB) degradedLB = true;
+      if(cVol && !noLB && Number(lb) < 1){ addWhy('量比<1'); continue; }
       if(cTurn && (to==='-' || Number(to)<toMin || Number(to)>toMax)){ addWhy('换手率区间外'); continue; }
       if(cMcap && (mc==='-' || mc==='0' || Number(mc)<mcMin || Number(mc)>mcMax)){ addWhy('市值区间外'); continue; }
-      if(cTheme && themeKws.length && !themeKws.some(k=>industry.includes(k))){ addWhy('题材不匹配'); continue; }
+      if(cTheme && themeKws.length && industry && !themeKws.some(k=>industry.includes(k))){ addWhy('题材不匹配'); continue; }
       coarse.push({code, name, industry, pct, price, lb:Number(lb), to:Number(to), mc:Number(mc)/1e8, isCX});
     }
     $('sCoarse').textContent = coarse.length;
@@ -717,8 +767,9 @@ async function run(){
     $('filterLog').style.display = '';
     $('filterLog').innerHTML = `<b>粗筛剔除统计：</b>${logLines || '无'}`
       + `<br><b>接口健康：</b>限流重试 ${NET.throttledHits} 次`
-      + `　数据源: 涨幅榜=${SRC.rank==='east'?'东财':'新浪备源'}/日K=${SRC.daily==='east'?'东财':'腾讯备源'}/5分K=${SRC.m5==='east'?'东财':'新浪备源'}/分时=${SRC.intraday==='east'?'东财':'腾讯备源'}`
-      + (SRC.rank==='backup'?'<br>ℹ 东财涨幅榜被限流，已自动切新浪备源（备源无量比/行业字段，相关条件已自动跳过）':'')
+      + `　数据源(${({auto:'智能',backup:'仅备源',east:'仅东财'})[SRC.mode]}): 涨幅榜=${SRC.rank==='east'?'东财':'新浪备源'}/日K=${SRC.daily==='east'?'东财':'腾讯备源'}/5分K=${SRC.m5==='east'?'东财':'新浪备源'}/分时=${SRC.intraday==='east'?'东财':'腾讯备源'}`
+      + (degradedLB?'<br>ℹ 当前涨幅榜无「量比」字段，量比条件已自动跳过（建议手动核对量比）':'')
+      + (SRC.rank==='backup' && SRC.mode==='auto'?'<br>ℹ 东财涨幅榜限流，已自动切新浪备源':'')
       + (replayMode?`<br>ℹ 非交易时段，已使用最近交易日 <b>${effectiveDate}</b> 数据回放`:'')
       + (apiSkipped?`<br><span style="color:#b4232a">${apiSkipped} 只因接口持续失败被跳过</span>`:'')
       + (stopFlag?'<br>⚠ 已手动停止':'');
